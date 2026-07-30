@@ -21,9 +21,7 @@ def chunk_dictionary(input_file, prefix, chunk_size=60000):
     # 1. Create the router file (prefix-0.json) containing ONLY the words mapping
     router_filename = os.path.join(output_dir, f"{prefix}-0.json")
     router_data = {
-        "data": {
-            "words": words_data
-        }
+        "data": words_data
     }
     with open(router_filename, 'w', encoding='utf-8') as f:
         json.dump(router_data, f, ensure_ascii=False)
