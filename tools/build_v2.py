@@ -12,6 +12,7 @@ It reads the existing dictionaries (unchanged; the current app keeps working) an
   v2/index/en.json, en-N   the same for the English headwords of the English–Sanskrit dictionaries
   v2/text/CODE/N.json      chunk N of a dictionary's entries: {id: entry}
   v2/forms/nouns.json      ending rules for nouns and pronouns (from Calculator+'s Subanta engine)
+  v2/forms/roots.json      the roots of Calculator+'s Dhātupāṭha with reference, gaṇa and padas
   v2/forms/v.json, v-N     verb forms → root and grammatical description: every form that Calculator+'s
                            Tinanta engine derives for the roots of its Dhātupāṭha (tools/verb_forms.jsonl),
                            and the present and future systems built from Apte's principal parts
@@ -330,12 +331,26 @@ def verb_rows():
     out.sort(key=lambda r: (loose(r[0]), collate(r[0])))
     return out
 
+def write_roots():
+    """forms/roots.json: root (SLP1) → [[Dhātupāṭha reference, gaṇa, padas]], for the conjugation tables"""
+    path = 'tools/verb_forms.jsonl'
+    if not os.path.exists(path): return 0
+    roots = {}
+    for line in open(path, encoding='utf-8'):
+        p = json.loads(line)
+        e = roots.setdefault(p['root'], {}).setdefault(p['ref'], [p['ref'], p['gana'], ''])
+        if p['pada'] not in e[2]: e[2] = ''.join(sorted(e[2] + p['pada'], reverse=True))   # 'P', 'A' or 'PA'
+    out = {r: sorted(v.values(), key=lambda e: [int(x) for x in e[0].split('.')]) for r, v in roots.items()}
+    dump(f'{OUT}/forms/roots.json', out)
+    return len(out)
+
+
 def write_forms():
     nr = noun_rules()
     if nr: dump(f'{OUT}/forms/nouns.json', nr)
     vr = verb_rows()
     nv, vb = write_index_named('forms', 'v', vr, lambda r: loose(r[0])) if vr else (0, 0)
-    print(f'Forms: {len(nr)} noun ending rules; {len(vr)} verb forms in {nv} shards ({vb / 1e6:.1f} MB)')
+    print(f'Forms: {len(nr)} noun ending rules; {len(vr)} verb forms in {nv} shards ({vb / 1e6:.1f} MB); {write_roots()} roots')
 
 def write_index_named(folder, name, rows, key):
     shards, cur, size = [], [], 0
