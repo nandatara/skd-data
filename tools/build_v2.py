@@ -11,6 +11,10 @@ It reads the existing dictionaries (unchanged; the current app keeps working) an
   v2/index/sa-N.json       shard N: rows [slp1, devanagari, refs], refs = "mw:12,13|ap90:7"
   v2/index/en.json, en-N   the same for the English headwords of the English–Sanskrit dictionaries
   v2/text/CODE/N.json      chunk N of a dictionary's entries: {id: entry}
+  v2/forms/nouns.json      ending rules for nouns and pronouns (from Calculator+'s Subanta engine)
+  v2/forms/v.json, v-N     verb forms → root and grammatical description: every form that Calculator+'s
+                           Tinanta engine derives for the roots of its Dhātupāṭha (tools/verb_forms.jsonl),
+                           and the present and future systems built from Apte's principal parts
 
 Rows are sorted by a 'loose' key (vowel length, retroflex/dental, sibilants and nasals ignored) and then
 in Sanskrit alphabetical order, so that a search for 'rama' or 'krishna' finds rāma and kṛṣṇa, and one shard
@@ -211,6 +215,139 @@ def write_index(name, rows, key):
     dump(f'{OUT}/index/{name}.json', {'shards': len(shards), 'first': firsts, 'rows': len(rows)})
     return len(shards), total
 
+
+# ------------------------------------------------------------------ inflected forms
+LAKARAS = ['law', 'liw', 'luw', 'lfw', 'low', 'laN', 'viDiliN', 'ASIrliN', 'luN', 'lfN']
+
+def noun_rules():
+    """ending rules from model paradigms: a form ending in f comes from a stem ending in s (case.number.gender)"""
+    path = 'tools/noun_paradigms.json'
+    if not os.path.exists(path): return []
+    G = {'PUMS': 'm', 'STRI': 'f', 'NAPUMSAKA': 'n'}
+    rules = {}
+    for p in load(path):
+        S, g = p['s'], G[p['g']]
+        for ci, forms in enumerate(p['cells']):
+            for F in forms:
+                if F == S: continue
+                k = 0
+                while k < min(len(S), len(F)) and S[k] == F[k]: k += 1
+                full = k == 0 or k < len(S) - 2              # the stem itself changes (pronouns, irregulars): match the whole form
+                key = (F, S, True) if full else (F[k:], S[k:], False)
+                if not key[0]: continue
+                r = rules.setdefault(key, {})
+                r.setdefault(S, set()).add(f'{ci // 3}.{ci % 3}.{g}')
+    # each rule keeps its labels per model stem, so that a candidate stem gets only the labels of models that end like it
+    out = [{'f': f, 's': st, 'full': full, 'ml': [[m] + sorted(ls) for m, ls in sorted(r.items())]} for (f, st, full), r in rules.items()]
+    out.sort(key=lambda r: (-len(r['f']), r['f']))
+    return out
+
+def engine_paradigms():
+    path = 'tools/verb_forms.jsonl'
+    if not os.path.exists(path): return []
+    return [json.loads(l) for l in open(path, encoding='utf-8') if l.strip()]
+
+def thematic_rules(pars):
+    """how the present and future systems of a thematic verb are built from its 3rd singular, read from the
+    engine's paradigms of BU (parasmaipada) and sparD (ātmanepada)"""
+    by = {(p['root'], p['lak'], p['pada']): p['cells'] for p in pars if p['cells'] and p['root'] in ('BU', 'sparD') and p['gana'] == 1}
+    rules = []
+    for root, pada in (('BU', 'P'), ('sparD', 'A')):
+        for base_lak, laks in (('law', ('law', 'laN', 'low', 'viDiliN')), ('lfw', ('lfw', 'lfN'))):
+            base = by.get((root, base_lak, pada))
+            if not base: continue
+            b3 = base[0][0]
+            for lak in laks:
+                cells = by.get((root, lak, pada))
+                if not cells: continue
+                for ci, forms in enumerate(cells):
+                    for F in forms:
+                        aug = lak in ('laN', 'lfN')
+                        G2 = F[1:] if aug and F.startswith('a') else F
+                        k = 0
+                        while k < min(len(b3), len(G2)) and b3[k] == G2[k]: k += 1
+                        rules.append({'base': base_lak, 'pada': pada, 's': b3[k:], 'f': G2[k:], 'aug': aug, 'lak': lak, 'cell': ci})
+    return rules
+
+VRDDHI = {'a': 'A', 'A': 'A', 'i': 'E', 'I': 'E', 'e': 'E', 'u': 'O', 'U': 'O', 'o': 'O', 'f': 'Ar', 'E': 'E', 'O': 'O'}
+def augment(stem): return VRDDHI[stem[0]] + stem[1:] if stem and stem[0] in VRDDHI else 'a' + stem
+
+def apte_parts():
+    """(root, gaṇa, form, kind) from Apte's '{cNc} P. (गच्छति, जगाम, …)' groups"""
+    words, text = read('ap90'); out = []
+    for hw, ids in words.items():
+        root = norm_slp(dev2slp(hw))
+        for i in ids:
+            t = text[i][0] if isinstance(text[i], list) else text[i]
+            if not re.search(r'\{c\d+c\}', t[:200]): continue
+            for m in re.finditer(r'\{c(\d+)c\}\s*([PAU])\.?[^({]{0,40}?\(([^)]*)\)', t[:1500]):
+                gana, marker = int(m.group(1)), None
+                for tok in re.split(r'[,;]', m.group(3)):
+                    tok = tok.strip().strip('-–— ')
+                    low = tok.lower()
+                    for mk in ('desid', 'freq', 'caus', 'pass'):
+                        if mk in low: marker = mk
+                    w = re.findall(r'[\u0900-\u097F]+(?:-[\u0900-\u097F]+)?', tok)
+                    if not w: continue
+                    for word in w[:1] if marker is None else w:
+                        forms = [word]
+                        if '-' in word:                      # बोधति-ते = बोधति, बोधते; करोति-कुरुते
+                            x, y = word.split('-', 1)
+                            forms = [x, y if len(y) > 2 else x[:len(x) - len(y)] + y]
+                        for f in forms:
+                            fs = norm_slp(dev2slp(f))
+                            if len(fs) < 2: continue
+                            if marker: kind = marker
+                            elif re.search(r'(zy|sy)(ati|ate)$', fs): kind = 'fut'
+                            elif re.search(r'(ati|ate|eti|oti|Ati|Iti|ti|te)$', fs) and not fs.startswith(('a', 'A')) or re.search(r'(ati|ate)$', fs): kind = 'pres'
+                            elif fs.endswith(('tum', 'tuM')): kind = 'inf'
+                            elif re.search(r'(ta|na|Ra|Ta|Da)$', fs): kind = 'ppp'
+                            elif fs[0] in 'aA' and re.search(r'(t|d|It|Id|ta)$', fs): kind = 'aor'
+                            else: kind = 'part'
+                            out.append((root, gana, fs, kind))
+    return out
+
+def verb_rows():
+    pars = engine_paradigms(); rows = {}
+    def add(form, root, label, src):
+        r = rows.setdefault((form, root), {'l': set(), 'src': set()}); r['l'].add(label); r['src'].add(src)
+    for p in pars:
+        if not p['cells']: continue
+        for ci, forms in enumerate(p['cells']):
+            for f in forms: add(norm_slp(f), p['root'], f"{p['lak']}.{p['pada']}.{ci}", 'e')
+    rules = thematic_rules(pars)
+    for root, gana, fs, kind in apte_parts():
+        if kind in ('pres', 'fut') and re.search(r'(ati|ate)$', fs):
+            pada = 'P' if fs.endswith('ti') else 'A'
+            base = 'law' if kind == 'pres' else 'lfw'
+            for r in rules:
+                if r['base'] != base or r['pada'] != pada or not fs.endswith(r['s']): continue
+                stem = fs[:len(fs) - len(r['s'])] + r['f']
+                add(augment(stem) if r['aug'] else stem, root, f"{r['lak']}.{pada}.{r['cell']}", 'a')
+        else:
+            add(fs, root, kind, 'a')
+    out = [[f, root, sorted(v['l'])] for (f, root), v in rows.items()]
+    out.sort(key=lambda r: (loose(r[0]), collate(r[0])))
+    return out
+
+def write_forms():
+    nr = noun_rules()
+    if nr: dump(f'{OUT}/forms/nouns.json', nr)
+    vr = verb_rows()
+    nv, vb = write_index_named('forms', 'v', vr, lambda r: loose(r[0])) if vr else (0, 0)
+    print(f'Forms: {len(nr)} noun ending rules; {len(vr)} verb forms in {nv} shards ({vb / 1e6:.1f} MB)')
+
+def write_index_named(folder, name, rows, key):
+    shards, cur, size = [], [], 0
+    for r in rows:
+        b = len(json.dumps(r, ensure_ascii=False).encode('utf-8')) + 1
+        if cur and size + b > SHARD_BYTES and key(r) != key(cur[-1]): shards.append(cur); cur, size = [], 0
+        cur.append(r); size += b
+    if cur: shards.append(cur)
+    total = sum(dump(f'{OUT}/{folder}/{name}-{k}.json', sh) for k, sh in enumerate(shards))
+    dump(f'{OUT}/{folder}/{name}.json', {'shards': len(shards), 'first': [key(sh[0]) for sh in shards], 'rows': len(rows)})
+    return len(shards), total
+
 def main():
     t0 = time.time()
     if not os.path.isdir(SRC): sys.exit('Run this from the root of skd-data (the folder that has dictionaries/).')
@@ -249,8 +386,10 @@ def main():
     ns, sb = write_index('sa', sa_rows, lambda r: loose(r[0]))
     ne, eb = write_index('en', en_rows, lambda r: re.sub('[^a-z]', '', r[0]))
     dump(f'{OUT}/catalog.json', catalog)
+    write_forms()
     print(f'Sanskrit index: {len(sa_rows)} headwords in {ns} shards ({sb / 1e6:.1f} MB); English: {len(en_rows)} in {ne} shards ({eb / 1e6:.1f} MB)')
     print(f'Text: {text_bytes / 1e6:.1f} MB in {sum(len(d["starts"]) for d in catalog["dicts"])} chunks; {time.time() - t0:.0f} s')
 
 if __name__ == '__main__':
-    main()
+    if '--forms' in sys.argv: write_forms()
+    else: main()
